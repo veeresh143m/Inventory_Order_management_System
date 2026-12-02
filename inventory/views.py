@@ -3,18 +3,36 @@ from datetime import timedelta
 from decimal import Decimal
 from functools import wraps
 from django.contrib import messages
+from django.contrib.auth import login
 from django.contrib.auth.decorators import login_required
+from django.contrib.auth.models import Group
 from django.db import transaction
 from django.db.models import F, Sum, Count
-from django.http import HttpResponse
+from django.http import Http404, HttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
-from .forms import OrderForm, ProductForm, ReceiveStockForm, SupplierForm
+from .forms import OrderForm, ProductForm, ReceiveStockForm, SignUpForm, SupplierForm
 from .models import Order, OrderItem, Product, StockMovement, Supplier
 
 MANAGERS = {"Inventory Manager"}
 INVENTORY = {"Inventory Manager", "Inventory Staff"}
 SALES = {"Inventory Manager", "Sales Staff"}
+
+def can_see_all_orders(user):
+    return user.is_superuser or user.groups.filter(name__in=MANAGERS | INVENTORY).exists()
+
+def signup(request):
+    if request.user.is_authenticated:
+        return redirect("dashboard")
+    form = SignUpForm(request.POST or None)
+    if request.method == "POST" and form.is_valid():
+        user = form.save()
+        sales_group, _ = Group.objects.get_or_create(name="Sales Staff")
+        user.groups.add(sales_group)
+        login(request, user)
+        messages.success(request, "Your account is ready. You can browse products and place orders.")
+        return redirect("dashboard")
+    return render(request, "registration/register.html", {"form": form})
 
 def role_required(roles):
     def decorator(view):
@@ -31,10 +49,16 @@ def role_required(roles):
 @login_required
 def dashboard(request):
     products=Product.objects.all()
+    recent_orders = Order.objects.select_related("created_by")
+    recent_movements = StockMovement.objects.select_related("product","user")
+    if not can_see_all_orders(request.user):
+        recent_orders = recent_orders.filter(created_by=request.user)
+        recent_movements = recent_movements.filter(user=request.user)
     context={"product_count":products.count(),"low_stock":products.filter(quantity__lte=F("reorder_level")),
       "low_count":products.filter(quantity__lte=F("reorder_level")).count(),"supplier_count":Supplier.objects.filter(is_active=True).count(),
-      "pending_count":Order.objects.filter(status=Order.Status.PENDING).count(),"recent_orders":Order.objects.select_related("created_by")[:6],
-      "recent_movements":StockMovement.objects.select_related("product","user")[:7]}
+      "pending_count":Order.objects.filter(status=Order.Status.PENDING).count(),"recent_orders":recent_orders[:6],
+      "recent_movements":recent_movements[:7],
+      "can_manage_inventory":request.user.is_superuser or request.user.groups.filter(name__in=INVENTORY).exists()}
     return render(request,"inventory/dashboard.html",context)
 
 @login_required
@@ -43,7 +67,8 @@ def product_list(request):
     query=request.GET.get("q","").strip()
     if query: qs=qs.filter(sku__icontains=query) | qs.filter(name__icontains=query) | qs.filter(category__icontains=query)
     if request.GET.get("low"): qs=qs.filter(quantity__lte=F("reorder_level"))
-    return render(request,"inventory/product_list.html",{"products":qs,"query":query})
+    return render(request,"inventory/product_list.html",{"products":qs,"query":query,
+        "can_manage_inventory":request.user.is_superuser or request.user.groups.filter(name__in=INVENTORY).exists()})
 
 @role_required(INVENTORY)
 def product_create(request):
@@ -67,8 +92,10 @@ def receive_stock(request,pk):
         messages.success(request,f"Received {qty} units of {product.sku}."); return redirect("product_list")
     return render(request,"inventory/form.html",{"form":form,"title":f"Receive stock: {product.name}","cancel_url":"product_list"})
 
-@login_required
-def supplier_list(request): return render(request,"inventory/supplier_list.html",{"suppliers":Supplier.objects.all()})
+@role_required(INVENTORY)
+def supplier_list(request):
+    return render(request,"inventory/supplier_list.html",{"suppliers":Supplier.objects.all(),
+        "can_manage_inventory":request.user.is_superuser or request.user.groups.filter(name__in=INVENTORY).exists()})
 
 @role_required(INVENTORY)
 def supplier_create(request):
@@ -77,7 +104,11 @@ def supplier_create(request):
     return render(request,"inventory/form.html",{"form":form,"title":"Add supplier","cancel_url":"supplier_list"})
 
 @login_required
-def order_list(request): return render(request,"inventory/order_list.html",{"orders":Order.objects.all()})
+def order_list(request):
+    orders = Order.objects.all()
+    if not can_see_all_orders(request.user):
+        orders = orders.filter(created_by=request.user)
+    return render(request,"inventory/order_list.html",{"orders":orders})
 
 @role_required(SALES)
 def order_create(request):
@@ -114,7 +145,10 @@ def order_create(request):
 @login_required
 def order_detail(request,pk):
     can_cancel=request.user.is_superuser or request.user.groups.filter(name="Inventory Manager").exists()
-    return render(request,"inventory/order_detail.html",{"order":get_object_or_404(Order.objects.prefetch_related("items__product"),pk=pk),"can_cancel":can_cancel})
+    order = get_object_or_404(Order.objects.prefetch_related("items__product"),pk=pk)
+    if not can_see_all_orders(request.user) and order.created_by_id != request.user.id:
+        raise Http404
+    return render(request,"inventory/order_detail.html",{"order":order,"can_cancel":can_cancel})
 
 @role_required(MANAGERS)
 def order_cancel(request,pk):
@@ -129,16 +163,24 @@ def order_cancel(request,pk):
         messages.success(request,"Order cancelled and stock restored.")
     return redirect("order_detail",pk=pk)
 
-@login_required
+@role_required(SALES | INVENTORY)
 def reports(request):
     since=timezone.now()-timedelta(days=30)
-    return render(request,"inventory/reports.html",{"low_stock":Product.objects.filter(quantity__lte=F("reorder_level")),"sales":Order.objects.filter(status__in=[Order.Status.PENDING,Order.Status.COMPLETED],created_at__gte=since).annotate(item_count=Count("items")),"movement_count":StockMovement.objects.filter(created_at__gte=since).count(),"period_start":since.date()})
+    movements = StockMovement.objects.filter(created_at__gte=since)
+    sales = Order.objects.filter(status__in=[Order.Status.PENDING,Order.Status.COMPLETED],created_at__gte=since)
+    if not can_see_all_orders(request.user):
+        movements = movements.filter(user=request.user)
+        sales = sales.filter(created_by=request.user)
+    return render(request,"inventory/reports.html",{"low_stock":Product.objects.filter(quantity__lte=F("reorder_level")),"sales":sales.annotate(item_count=Count("items")),"movement_count":movements.count(),"period_start":since.date()})
 
 @login_required
 def movement_export(request):
     response=HttpResponse(content_type="text/csv"); response["Content-Disposition"]='attachment; filename="stock-movements.csv"'
     writer=csv.writer(response); writer.writerow(["Date","SKU","Product","Type","Change","Balance","User","Note"])
-    for m in StockMovement.objects.select_related("product","user"):
+    movements = StockMovement.objects.select_related("product","user")
+    if not can_see_all_orders(request.user):
+        movements = movements.filter(user=request.user)
+    for m in movements:
         writer.writerow([m.created_at.isoformat(),m.product.sku,m.product.name,m.get_kind_display(),m.quantity_change,m.balance_after,m.user or "",m.note])
     return response
 
