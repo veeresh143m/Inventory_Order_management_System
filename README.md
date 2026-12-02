@@ -52,4 +52,3 @@ This is a local portfolio/demo setup. Before public deployment, set a private `S
 The repository includes `render.yaml` for a Django web service on Render with an external Neon PostgreSQL database. Create a free Neon Postgres project, then connect this repository to Render as a Blueprint. During setup, provide Neon’s connection URL as `DATABASE_URL`; it is not stored in this repository. The build installs dependencies, collects static files, applies migrations, creates the access groups, and loads sample inventory. Create the first production administrator from the Render Shell with `python manage.py createsuperuser`; do not reuse the local demo password.
 
 The free Render web service can spin down when idle. Neon’s free plan has no 30-day database deletion timer; its compute sleeps when idle and the free plan has monthly usage limits. Keep a copy of important data and monitor Neon’s quota.
-
